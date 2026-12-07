@@ -1,10 +1,14 @@
-//1-Click Bulk Client Folder Generator (50 Clients × 9 Services)
+// ============================================================================
+// 1. 1-CLICK BULK CLIENT FOLDER GENERATOR (50 Clients x 9 Services)
+// ============================================================================
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
   ui.createMenu('⚡ Automation⚡')
     .addItem('1. Generate Client Folders', 'createClientFolderStructure')
     .addSeparator()
     .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
+    .addSeparator()
+    .addItem('3. Recalculate Hours Spent (Excl. Paused)', 'recalculateExistingHoursSpent')
     .addToUi();
 }
 
@@ -25,7 +29,7 @@ function createClientFolderStructure() {
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('_client_master_');
-  
+
   if (!sheet) {
     SpreadsheetApp.getUi().alert('Error: Please create a tab named "_client_master_" first.');
     return;
@@ -64,7 +68,6 @@ function createClientFolderStructure() {
     let clientFolder;
     let clientFolderUrl = existingUrl;
 
-    // 1. Create folder if not already created
     if (status !== 'Created') {
       clientFolder = parentFolder.createFolder(clientName);
       clientFolderUrl = clientFolder.getUrl();
@@ -76,7 +79,6 @@ function createClientFolderStructure() {
       sheet.getRange(i + 2, 3).setValue(clientFolderUrl);
       sheet.getRange(i + 2, 4).setValue('Created');
     } else if (existingUrl) {
-      // Extract Folder ID from existing URL
       const match = existingUrl.match(/[-\w]{25,}/);
       if (match) {
         clientFolder = DriveApp.getFolderById(match[0]);
@@ -84,30 +86,21 @@ function createClientFolderStructure() {
     }
 
     /*
-    // 2. Grant View Access to Client SPOC Email (Disabled: Kundan Sir prefers manual sharing when needed)
+    // Optional SPOC sharing disabled by preference
     if (clientFolder && spocEmail && spocEmail.includes('@')) {
       try {
         Drive.Permissions.insert(
-          {
-            role: 'reader',
-            type: 'user',
-            value: spocEmail
-          },
+          { role: 'reader', type: 'user', value: spocEmail },
           clientFolder.getId(),
-          {
-            supportsAllDrives: true,
-            sendNotificationEmails: false
-          }
+          { supportsAllDrives: true, sendNotificationEmails: false }
         );
       } catch (permErr) {
-        // Fallback to standard DriveApp method if Drive API v2 isn't enabled
         try {
           clientFolder.addViewer(spocEmail);
         } catch (fallbackErr) {
           SpreadsheetApp.getUi().alert(
             'Folder created for ' + clientName + ', but could not share with ' + spocEmail + '.\n' +
-            'Reason: ' + fallbackErr.message + '\n\n' +
-            'Check Shared Drive Settings > "Allow people outside Kundan & Associates to access files".'
+            'Reason: ' + fallbackErr.message
           );
         }
       }
@@ -122,17 +115,23 @@ function createClientFolderStructure() {
 }
 
 
-
-//Tamper-Proof Automated Time Tracking
+// ============================================================================
+// 2. TAMPER-PROOF AUTOMATED TIME TRACKING (Excl. Under Review & Waiting on Client)
+// ============================================================================
 const TIME_TRACKER_CONFIG = {
   SHEET_NAME: 'OpsCentral',
-  END_DATE_COL: 16,      // Col P (shifted from O)
-  TASK_STATUS_COL: 20,   // Col T (shifted from S)
-  HOURS_SPENT_COL: 22,   // Col V (shifted from U)
-  STARTED_AT_COL: 28,    // Col AC (shifted from AB - hidden audit timestamp)
-  COMPLETED_AT_COL: 29,  // Col AD (shifted from AC - hidden audit timestamp)
+  LOG_SHEET_NAME: '_timer_log_',
+  START_ROW: 2,
+  END_DATE_COL: 16,      // Col P
+  TASK_STATUS_COL: 20,   // Col T
+  HOURS_SPENT_COL: 22,   // Col V
+  STARTED_AT_COL: 28,    // Col AB (Start Timestamp)
+  COMPLETED_AT_COL: 29,  // Col AC (End Timestamp)
   WORK_START_HOUR: 10,   // 10:00 AM
-  WORK_END_HOUR: 19      // 7:00 PM (19:00)
+  WORK_END_HOUR: 19,     // 7:00 PM (19:00)
+  ACTIVE_STATUSES: new Set(['In Progress']),
+  PAUSED_STATUSES: new Set(['Under Review', 'Waiting on Client']),
+  TERMINAL_STATUSES: new Set(['Completed'])
 };
 
 function setupTimeTrackingColumns() {
@@ -155,64 +154,182 @@ function setupTimeTrackingColumns() {
   }
 }
 
-function handleTimeTrackingEdit(e) {
+function onEdit(e) {
   if (!e || !e.range) return;
 
   const sheet = e.range.getSheet();
   if (sheet.getName() !== TIME_TRACKER_CONFIG.SHEET_NAME) return;
 
+  if (e.range.getNumRows() !== 1 || e.range.getNumColumns() !== 1) return;
+
   const row = e.range.getRow();
   const col = e.range.getColumn();
+  if (row < TIME_TRACKER_CONFIG.START_ROW || col !== TIME_TRACKER_CONFIG.TASK_STATUS_COL) return;
 
-  if (row < 2 || col !== TIME_TRACKER_CONFIG.TASK_STATUS_COL || e.range.getNumRows() > 1) return;
-
-  const newStatus = (e.value || '').toString().trim();
-  if (!newStatus) return;
+  const newStatus = String(e.value || '').trim();
+  const oldStatus = String(e.oldValue || '').trim();
+  if (!newStatus || newStatus === oldStatus) return;
 
   const now = new Date();
-  const startedCell = sheet.getRange(row, TIME_TRACKER_CONFIG.STARTED_AT_COL);
-  const completedCell = sheet.getRange(row, TIME_TRACKER_CONFIG.COMPLETED_AT_COL);
-  const hoursCell = sheet.getRange(row, TIME_TRACKER_CONFIG.HOURS_SPENT_COL);
+  const taskId = String(sheet.getRange(row, 1).getValue() || '').trim();
+  const startTsCell = sheet.getRange(row, TIME_TRACKER_CONFIG.STARTED_AT_COL);
+  const endTsCell = sheet.getRange(row, TIME_TRACKER_CONFIG.COMPLETED_AT_COL);
   const endDateCell = sheet.getRange(row, TIME_TRACKER_CONFIG.END_DATE_COL);
 
-  if (newStatus === 'In Progress') {
-    if (!startedCell.getValue()) {
-      startedCell.setValue(now);
-    }
-    if (completedCell.getValue()) {
-      completedCell.clearContent();
-      hoursCell.clearContent();
-      endDateCell.clearContent();
-    }
-  } else if (newStatus === 'Under Review') {
-    if (!startedCell.getValue()) {
-      startedCell.setValue(now);
-    }
-    if (completedCell.getValue()) {
-      completedCell.clearContent();
-      hoursCell.clearContent();
-      endDateCell.clearContent();
-    }
-  } else if (newStatus === 'Completed') {
-    let startTime = startedCell.getValue();
-    if (!startTime) {
-      startTime = now;
-      startedCell.setValue(startTime);
-    }
+  const prevStartTs = parseValidDate_(startTsCell.getValue());
+  const prevEndTs = parseValidDate_(endTsCell.getValue());
 
-    completedCell.setValue(now);
+  // Close & log prior active ("In Progress") segment
+  if (TIME_TRACKER_CONFIG.ACTIVE_STATUSES.has(oldStatus) && prevStartTs) {
+    appendTimerLog_(taskId, row, oldStatus, 'ACTIVE', prevStartTs, now);
+  }
+
+  // Close & log prior paused ("Under Review" or "Waiting on Client") segment
+  if (TIME_TRACKER_CONFIG.PAUSED_STATUSES.has(oldStatus)) {
+    const pauseStart = prevEndTs || now;
+    appendTimerLog_(taskId, row, oldStatus, 'PAUSED', pauseStart, now);
+  }
+
+  // 1. Pause status ("Under Review" or "Waiting on Client") -> stop timer & record end timestamp
+  if (TIME_TRACKER_CONFIG.PAUSED_STATUSES.has(newStatus)) {
+    startTsCell.clearContent();
+    endTsCell.setValue(now);
+    recalculateTaskHours_(sheet, row, now);
+    return;
+  }
+
+  // 2. Resuming work ("In Progress") -> start new active timestamp & clear end timestamp
+  if (TIME_TRACKER_CONFIG.ACTIVE_STATUSES.has(newStatus)) {
+    startTsCell.setValue(now);
+    endTsCell.clearContent();
+    return;
+  }
+
+  // 3. Completed -> stop timer, finalize active hours, and set End Date (Col P) if blank
+  if (TIME_TRACKER_CONFIG.TERMINAL_STATUSES.has(newStatus)) {
+    startTsCell.clearContent();
+    endTsCell.setValue(now);
+    recalculateTaskHours_(sheet, row, now);
+
     if (!endDateCell.getValue()) {
-      endDateCell.setValue(now);
+      endDateCell.setValue(new Date(now.getFullYear(), now.getMonth(), now.getDate()));
     }
-
-    const startObj = new Date(startTime);
-    const businessHours = calculateBusinessHours_(startObj, now);
-    hoursCell.setValue(Number(businessHours.toFixed(2)));
   }
 }
 
 /**
-- Calculates elapsed hours strictly within Mon–Sat, 10:00 AM – 7:00 PM (excludes Sundays & off-hours)
+ * Recalculates Hours Spent (Col V) across OpsCentral using only ACTIVE ("In Progress")
+ * intervals and strictly excluding "Under Review" and "Waiting on Client" time.
+ */
+function recalculateExistingHoursSpent() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(TIME_TRACKER_CONFIG.SHEET_NAME);
+  if (!sheet) {
+    SpreadsheetApp.getUi().alert('Error: Sheet "' + TIME_TRACKER_CONFIG.SHEET_NAME + '" not found.');
+    return;
+  }
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow < TIME_TRACKER_CONFIG.START_ROW) return;
+
+  const now = new Date();
+  let updatedRows = 0;
+
+  for (let row = TIME_TRACKER_CONFIG.START_ROW; row <= lastRow; row++) {
+    const clientName = String(sheet.getRange(row, 2).getValue() || '').trim();
+    const taskId = String(sheet.getRange(row, 1).getValue() || '').trim();
+    if (!clientName && !taskId) continue;
+
+    recalculateTaskHours_(sheet, row, now);
+    updatedRows++;
+  }
+
+  SpreadsheetApp.flush();
+  SpreadsheetApp.getUi().alert(
+    'Recalculated Hours Spent (Col V) for ' + updatedRows +
+    ' tasks (excluding "Under Review" and "Waiting on Client").'
+  );
+}
+
+function recalculateTaskHours_(sheet, row, referenceNow) {
+  const now = referenceNow || new Date();
+  const taskId = String(sheet.getRange(row, 1).getValue() || '').trim();
+  const currentStatus = String(sheet.getRange(row, TIME_TRACKER_CONFIG.TASK_STATUS_COL).getValue() || '').trim();
+  const openStartTs = parseValidDate_(sheet.getRange(row, TIME_TRACKER_CONFIG.STARTED_AT_COL).getValue());
+  const hoursCell = sheet.getRange(row, TIME_TRACKER_CONFIG.HOURS_SPENT_COL);
+
+  // Sum logged ACTIVE intervals (Mon-Sat, 10:00 AM - 7:00 PM), excluding PAUSED statuses
+  let totalBusinessHours = getLoggedActiveBusinessHours_(taskId, row);
+
+  // Add currently running segment ONLY if status is actively "In Progress" (never if paused/completed)
+  if (
+    TIME_TRACKER_CONFIG.ACTIVE_STATUSES.has(currentStatus) &&
+    !TIME_TRACKER_CONFIG.PAUSED_STATUSES.has(currentStatus) &&
+    openStartTs &&
+    now > openStartTs
+  ) {
+    totalBusinessHours += calculateBusinessHours_(openStartTs, now);
+  }
+
+  hoursCell.setValue(Math.round(totalBusinessHours * 100) / 100);
+}
+
+function appendTimerLog_(taskId, row, status, bucket, startDate, endDate) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let logSheet = ss.getSheetByName(TIME_TRACKER_CONFIG.LOG_SHEET_NAME);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(TIME_TRACKER_CONFIG.LOG_SHEET_NAME);
+    logSheet.appendRow([
+      'Logged At', 'TaskID', 'OpsRow', 'Status', 'Bucket',
+      'Start Time', 'End Time', 'Business Hours'
+    ]);
+    logSheet.hideSheet();
+  }
+
+  const bizHours = calculateBusinessHours_(startDate, endDate);
+  logSheet.appendRow([
+    new Date(),
+    taskId,
+    row,
+    status,
+    bucket,
+    startDate,
+    endDate,
+    Math.round(bizHours * 10000) / 10000
+  ]);
+}
+
+function getLoggedActiveBusinessHours_(taskId, row) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName(TIME_TRACKER_CONFIG.LOG_SHEET_NAME);
+  if (!logSheet || logSheet.getLastRow() < 2) return 0;
+
+  const rows = logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 8).getValues();
+  let totalHours = 0;
+
+  for (let i = 0; i < rows.length; i++) {
+    const [ , loggedTaskId, loggedRow, loggedStatus, bucket, startVal, endVal ] = rows[i];
+    const matchesTask = (taskId && String(loggedTaskId).trim() === taskId) || Number(loggedRow) === Number(row);
+    if (!matchesTask) continue;
+
+    // Strictly skip PAUSED statuses ("Under Review" & "Waiting on Client") and non-ACTIVE buckets
+    const cleanStatus = String(loggedStatus || '').trim();
+    if (bucket !== 'ACTIVE' || TIME_TRACKER_CONFIG.PAUSED_STATUSES.has(cleanStatus)) {
+      continue;
+    }
+
+    const startDt = parseValidDate_(startVal);
+    const endDt = parseValidDate_(endVal);
+    if (startDt && endDt && endDt > startDt) {
+      totalHours += calculateBusinessHours_(startDt, endDt);
+    }
+  }
+
+  return totalHours;
+}
+
+/**
+ * Calculates elapsed hours strictly within Mon-Sat, 10:00 AM - 7:00 PM
  */
 function calculateBusinessHours_(startDate, endDate) {
   if (!startDate || !endDate || endDate <= startDate) return 0;
@@ -229,18 +346,14 @@ function calculateBusinessHours_(startDate, endDate) {
         cursor.getMonth(),
         cursor.getDate(),
         TIME_TRACKER_CONFIG.WORK_START_HOUR,
-        0,
-        0,
-        0
+        0, 0, 0
       );
       const workEnd = new Date(
         cursor.getFullYear(),
         cursor.getMonth(),
         cursor.getDate(),
         TIME_TRACKER_CONFIG.WORK_END_HOUR,
-        0,
-        0,
-        0
+        0, 0, 0
       );
 
       const effectiveStart = startDate > workStart ? startDate : workStart;
@@ -256,8 +369,17 @@ function calculateBusinessHours_(startDate, endDate) {
   return totalMs / (1000 * 60 * 60);
 }
 
+function parseValidDate_(val) {
+  if (!val) return null;
+  if (val instanceof Date && !isNaN(val.getTime())) return val;
+  const parsed = new Date(val);
+  return isNaN(parsed.getTime()) ? null : parsed;
+}
 
-//Automated Email Alerts (Assignment & Review)
+
+// ============================================================================
+// 3. AUTOMATED EMAIL ALERTS (Assignment & Review)
+// ============================================================================
 const EMAIL_ALERT_CONFIG = {
   TRACKER_SHEET_NAME: 'OpsCentral',
   EMPLOYEE_SHEET_NAME: '_employee_master_',
@@ -269,14 +391,14 @@ const EMAIL_ALERT_CONFIG = {
     COMPANY_POC: 3,    // Col C
     SERVICE: 4,        // Col D
     DELIVERABLE: 5,    // Col E
-    NOTES: 6,          // Col F (inserted here)
-    ASSIGNED_TO: 7,    // Col G (shifted from F)
-    ASSIST: 8,         // Col H (shifted from G)
-    REVIEWER: 9,       // Col I (shifted from H)
-    REVIEW_STATUS: 10, // Col J (shifted from I - Checkbox)
-    DUE_DATE: 17,      // Col Q (shifted from P)
-    TASK_STATUS: 20,   // Col T (shifted from S)
-    PROJECT_LINK: 21   // Col U (shifted from T)
+    NOTES: 6,          // Col F
+    ASSIGNED_TO: 7,    // Col G
+    ASSIST: 8,         // Col H
+    REVIEWER: 9,       // Col I
+    REVIEW_STATUS: 10, // Col J (Checkbox)
+    DUE_DATE: 17,      // Col Q
+    TASK_STATUS: 20,   // Col T
+    PROJECT_LINK: 21   // Col U
   }
 };
 
@@ -297,7 +419,6 @@ function handleEmailAlertsEdit(e) {
     ? richLink.getLinkUrl()
     : (rowVals[c.PROJECT_LINK - 1] || '').toString().trim();
 
-  // Auto-default Reviewer (Col I) to Kundan Kumar if blank on an active row edit
   let reviewer = (rowVals[c.REVIEWER - 1] || '').toString().trim();
   const hasTaskContext =
     rowVals[c.CLIENT_NAME - 1] ||
@@ -321,9 +442,8 @@ function handleEmailAlertsEdit(e) {
   const dueDate = formatAlertDate_(rowVals[c.DUE_DATE - 1]);
 
   const empMap = getActiveEmployeeEmailMap_();
-
-  // 1. Primary Assignee (Col G) or Assist (Col H) assigned/changed
   const newVal = (e.value || '').toString().trim();
+
   if ((col === c.ASSIGNED_TO || col === c.ASSIST) && newVal) {
     const targetEmail = empMap[newVal.toLowerCase()];
     if (targetEmail) {
@@ -350,7 +470,6 @@ function handleEmailAlertsEdit(e) {
     }
   }
 
-  // 2. Task Status (Col T) changed to "Under Review" -> Notify Reviewer (defaults to Kundan Kumar)
   if (col === c.TASK_STATUS && newVal === 'Under Review') {
     const effectiveReviewer = reviewer || EMAIL_ALERT_CONFIG.DEFAULT_REVIEWER_NAME;
     const reviewerEmail =
@@ -378,7 +497,6 @@ function handleEmailAlertsEdit(e) {
     safeSendAlertEmail_(reviewerEmail, subject, body);
   }
 
-  // 3. Review Status (Col J) checkbox marked TRUE -> Notify Assigned To (and Assist if present)
   const isCheckedTrue = e.value === 'TRUE' || e.value === true;
   if (col === c.REVIEW_STATUS && isCheckedTrue) {
     const effectiveReviewer = reviewer || EMAIL_ALERT_CONFIG.DEFAULT_REVIEWER_NAME;
@@ -432,11 +550,7 @@ function getActiveEmployeeEmailMap_() {
 
 function safeSendAlertEmail_(recipient, subject, body, ccEmail) {
   try {
-    const options = {
-      to: recipient,
-      subject: subject,
-      body: body
-    };
+    const options = { to: recipient, subject: subject, body: body };
     if (ccEmail && ccEmail !== recipient) {
       options.cc = ccEmail;
     }
@@ -455,12 +569,17 @@ function formatAlertDate_(val) {
 }
 
 
-// 1-Click Sort Active Tasks to Top (Not Started -> In Progress -> Under Review -> Completed)
+// ============================================================================
+// 4. 1-CLICK SORT ACTIVE QUEUE FUNNEL (Strictly scoped to _active_queue_)
+// Order: Not Started -> In Progress -> Under Review -> Waiting on Client -> Completed
+// ============================================================================
 function sortActiveTasksToTop() {
+  const QUEUE_SHEET_NAME = '_active_queue_';
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('OpsCentral');
+  const sheet = ss.getSheetByName(QUEUE_SHEET_NAME);
+
   if (!sheet) {
-    SpreadsheetApp.getUi().alert('Error: Sheet "OpsCentral" not found.');
+    SpreadsheetApp.getUi().alert('Error: Sheet "' + QUEUE_SHEET_NAME + '" not found.');
     return;
   }
 
@@ -468,11 +587,10 @@ function sortActiveTasksToTop() {
   const lastCol = sheet.getLastColumn();
   if (lastRow < 2) return;
 
-  // Read all data rows (Row 2 to lastRow)
   const fullRange = sheet.getRange(2, 1, lastRow - 1, lastCol);
   const values = fullRange.getValues();
 
-  // Find the last row that actually has a Client Name (Col B = index 1) or Deliverable (Col E = index 4)
+  // Locate last populated row in _active_queue_ (Client Name col index 1 or Deliverable col index 4)
   let activeDataRowCount = 0;
   for (let i = values.length - 1; i >= 0; i--) {
     const clientName = String(values[i][1] || '').trim();
@@ -484,32 +602,37 @@ function sortActiveTasksToTop() {
   }
 
   if (activeDataRowCount < 2) {
-    SpreadsheetApp.getUi().alert('Not enough populated task rows to sort.');
+    SpreadsheetApp.getUi().alert('Not enough populated task rows to sort in ' + QUEUE_SHEET_NAME + '.');
     return;
   }
 
-  // Priority weight for Task Status (Col T = index 19)
+  // Locate "Task Status" and "Due Date" dynamically by header name in _active_queue_,
+  // falling back to 0-based indices 15 (Col P) and 12 (Col M) if headers differ
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h || '').trim());
+  const statusHeaderIdx = headers.indexOf('Task Status');
+  const dueHeaderIdx = headers.indexOf('Due Date');
+  const statusIdx = statusHeaderIdx >= 0 ? statusHeaderIdx : 15;
+  const dueIdx = dueHeaderIdx >= 0 ? dueHeaderIdx : 12;
+
   const statusWeight = {
     'Not Started': 1,
-    '': 1,
     'In Progress': 2,
     'Under Review': 3,
-    'Completed': 4
+    'Waiting on Client': 4,
+    '': 5,
+    'Completed': 6
   };
 
-  // Use a temporary helper column right after lastCol to sort cleanly in-place without breaking cell formulas/hyperlinks
   const helperCol = lastCol + 1;
   const sortKeys = [];
 
   for (let i = 0; i < activeDataRowCount; i++) {
-    const status = String(values[i][19] || '').trim(); // Col T (index 19) = Task Status
-    const dueDate = values[i][16];                     // Col Q (index 16) = Due Date
-    const weight = Object.prototype.hasOwnProperty.call(statusWeight, status) ? statusWeight[status] : 1;
+    const status = String(values[i][statusIdx] || '').trim();
+    const dueDate = values[i][dueIdx];
+    const weight = Object.prototype.hasOwnProperty.call(statusWeight, status) ? statusWeight[status] : 5;
 
-    // Combine status weight + due date timestamp so Due Date acts as a secondary tie-breaker
-    const dueMs = (dueDate instanceof Date && !isNaN(dueDate))
-      ? dueDate.getTime()
-      : 9999999999999;
+    const parsedDue = parseValidDate_(dueDate);
+    const dueMs = parsedDue ? parsedDue.getTime() : 9999999999999;
 
     const compositeKey = `${weight}_${String(dueMs).padStart(15, '0')}`;
     sortKeys.push([compositeKey]);
@@ -517,41 +640,13 @@ function sortActiveTasksToTop() {
 
   sheet.getRange(2, helperCol, activeDataRowCount, 1).setValues(sortKeys);
 
-  // Sort ONLY the populated task rows (preserving TaskIDs/formulas/rich-text Project Links)
   const sortRange = sheet.getRange(2, 1, activeDataRowCount, helperCol);
   sortRange.sort({ column: helperCol, ascending: true });
 
-  // Clean up temporary helper column
   sheet.getRange(2, helperCol, activeDataRowCount, 1).clearContent();
 
   SpreadsheetApp.flush();
-  SpreadsheetApp.getUi().alert('Sorted! Order: Not Started → In Progress → Under Review → Completed.');
-}
-
-
-function recalculateExistingHoursSpent() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(TIME_TRACKER_CONFIG.SHEET_NAME);
-  if (!sheet) return;
-
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return;
-
-  const startVals = sheet.getRange(2, TIME_TRACKER_CONFIG.STARTED_AT_COL, lastRow - 1, 1).getValues();
-  const endVals = sheet.getRange(2, TIME_TRACKER_CONFIG.COMPLETED_AT_COL, lastRow - 1, 1).getValues();
-  const hoursOut = [];
-
-  for (let i = 0; i < lastRow - 1; i++) {
-    const sVal = startVals[i][0];
-    const eVal = endVals[i][0];
-    if (sVal && eVal) {
-      const hrs = calculateBusinessHours_(new Date(sVal), new Date(eVal));
-      hoursOut.push([Number(hrs.toFixed(2))]);
-    } else {
-      hoursOut.push([sheet.getRange(i + 2, TIME_TRACKER_CONFIG.HOURS_SPENT_COL).getValue()]);
-    }
-  }
-
-  sheet.getRange(2, TIME_TRACKER_CONFIG.HOURS_SPENT_COL, hoursOut.length, 1).setValues(hoursOut);
-  SpreadsheetApp.getUi().alert('Recalculated Hours Spent (Col V) from Start (Col AB) and End (Col AC) timestamps.');
+  SpreadsheetApp.getUi().alert(
+    'Sorted ' + QUEUE_SHEET_NAME + ': Not Started → In Progress → Under Review → Waiting on Client → Completed.'
+  );
 }
