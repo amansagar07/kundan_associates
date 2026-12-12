@@ -7,8 +7,8 @@ function onOpen() {
     .addItem('1. Generate Client Folders', 'createClientFolderStructure')
     .addSeparator()
     .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
-    .addSeparator()
-    .addItem('3. Recalculate Hours Spent (Excl. Paused)', 'recalculateExistingHoursSpent')
+    // .addSeparator()
+    // .addItem('3. Recalculate Hours Spent (Excl. Paused)', 'recalculateExistingHoursSpent')
     .addToUi();
 }
 
@@ -649,4 +649,698 @@ function sortActiveTasksToTop() {
   SpreadsheetApp.getUi().alert(
     'Sorted ' + QUEUE_SHEET_NAME + ': Not Started → In Progress → Under Review → Waiting on Client → Completed.'
   );
+}
+
+
+// ============================================================================
+// DAILY DASHBOARD A4 PDF SNAPSHOT & EMAIL AUTOMATION (8:00 PM IST)
+// ============================================================================
+const SNAPSHOT_CONFIG = {
+  SHEET_NAME: 'Dashboard & Analytics',
+  DRIVE_FOLDER_ID: '11P4pa63GHmta012lTRt2fEb9_-sdNSiZ',
+  RECIPIENT_EMAIL: 'pcskundan@cskundan.com',
+  TIMEZONE: 'Asia/Kolkata',
+  CELLS: {
+    MONTH: 'B6',
+    WEEK: 'D6',
+    COMPARISON: 'F6',
+    CUSTOM_START: 'H6',
+    CUSTOM_END: 'L6',
+    CLIENT: 'N6',
+    SERVICE: 'B8',
+    DELIVERABLE: 'E8',
+    ASSIGNED_TO: 'H8',
+    ASSIST: 'M8'
+  },
+  DEFAULTS: {
+    MONTH: 'Current Month',   // Resolves dynamically to Dec 2026 (and future months automatically)
+    WEEK: 'All Weeks',
+    COMPARISON: 'MoM',
+    CLIENT: 'All Clients',
+    SERVICE: 'All Services',
+    DELIVERABLE: 'All Deliverables',
+    ASSIGNED_TO: 'All Staff',
+    ASSIST: 'All Assist'
+  }
+};
+
+/**
+ * Adds a manual "Send Daily Dashboard PDF Now" button to your Automation menu
+ */
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('⚡ Automation⚡')
+    .addItem('1. Generate Client Folders', 'createClientFolderStructure')
+    .addSeparator()
+    .addItem('2. Send Daily Dashboard PDF Now', 'sendDailyDashboardSnapshot')
+    // .addSeparator()
+    // .addItem('3. Sort Active Tasks to Top', 'sortActiveTasksToTop')
+    // .addSeparator()
+    // .addItem('4. Setup 8:00 PM IST Daily PDF Trigger', 'createDaily8PMTrigger')
+    .addToUi();
+}
+
+/**
+ * Main function:
+ * 1. Sets Comparison = Custom, Custom Start = Today, Custom End = Today
+ * 2. Exports "Dashboard & Analytics" as an A4 PDF and saves to Drive
+ * 3. Emails PDF as a physical attachment to pcskundan@cskundan.com
+ * 4. Restores dashboard filters back to default (Screenshot 3)
+ */
+function sendDailyDashboardSnapshot() {
+  const tz = SNAPSHOT_CONFIG.TIMEZONE;
+  const now = new Date();
+
+  // Skip PDF export and email on Sundays (0 = Sunday in 'u' or parse day name in IST)
+  const dayName = Utilities.formatDate(now, tz, 'EEE'); // 'Sun' on Sundays
+  if (dayName === 'Sun') {
+    Logger.log('Skipping daily dashboard PDF snapshot on Sunday.');
+    return;
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dashSheet = ss.getSheetByName(SNAPSHOT_CONFIG.SHEET_NAME);
+  if (!dashSheet) {
+    throw new Error('Sheet "' + SNAPSHOT_CONFIG.SHEET_NAME + '" not found.');
+  }
+
+  const todayStr = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const displayDate = Utilities.formatDate(now, tz, 'dd MMM yyyy');
+  const c = SNAPSHOT_CONFIG.CELLS;
+  const d = SNAPSHOT_CONFIG.DEFAULTS;
+
+  try {
+    // 1. Apply clean Custom Today filter state for the daily snapshot
+    dashSheet.getRange(c.MONTH).setValue('All Months');
+    dashSheet.getRange(c.WEEK).setValue(d.WEEK);
+    dashSheet.getRange(c.CLIENT).setValue(d.CLIENT);
+    dashSheet.getRange(c.SERVICE).setValue(d.SERVICE);
+    dashSheet.getRange(c.DELIVERABLE).setValue(d.DELIVERABLE);
+    dashSheet.getRange(c.ASSIGNED_TO).setValue(d.ASSIGNED_TO);
+    dashSheet.getRange(c.ASSIST).setValue(d.ASSIST);
+
+    dashSheet.getRange(c.COMPARISON).setValue('Custom');
+    dashSheet.getRange(c.CUSTOM_START).setNumberFormat('@').setValue(todayStr);
+    dashSheet.getRange(c.CUSTOM_END).setNumberFormat('@').setValue(todayStr);
+
+    // Flush & wait so formulas and charts finish recalculating before export
+    SpreadsheetApp.flush();
+    Utilities.sleep(6000);
+
+    // 2. Export "Dashboard & Analytics" tab as A4 Landscape PDF
+    const pdfBlob = exportSheetAsA4Pdf_(ss, dashSheet, `Kundan_Associates_Dashboard_${todayStr}.pdf`);
+
+    // 3. Save physical PDF copy to target Google Drive folder
+    const folder = DriveApp.getFolderById(SNAPSHOT_CONFIG.DRIVE_FOLDER_ID);
+    const savedFile = folder.createFile(pdfBlob);
+
+    // 4. Send email with physical PDF attachment
+    const subject = `Kundan & Associates • Daily Delivery & Analytics Snapshot (${displayDate})`;
+    const body =
+      `Hi Team,\n\n` +
+      `Please find attached the daily A4 PDF snapshot of the Executive Delivery & Analytics Dashboard for ${displayDate} (Comparison: Custom | ${todayStr} to ${todayStr}).\n\n` +
+      `• Drive Archive Copy: ${savedFile.getUrl()}\n\n` +
+      `Regards,\nKundan & Associates Automation`;
+
+    MailApp.sendEmail({
+      to: SNAPSHOT_CONFIG.RECIPIENT_EMAIL,
+      subject: subject,
+      body: body,
+      attachments: [savedFile.getAs(MimeType.PDF)]
+    });
+  } finally {
+    // 5. Restore dashboard filters back to Current Month & MoM
+    resetDashboardFiltersToDefault_(dashSheet);
+  }
+}
+
+/**
+ * Resets all Dashboard & Analytics filter controls back to default state
+ */
+function resetDashboardFiltersToDefault_(dashSheet) {
+  const c = SNAPSHOT_CONFIG.CELLS;
+  const d = SNAPSHOT_CONFIG.DEFAULTS;
+
+  dashSheet.getRange(c.MONTH).setValue(d.MONTH);
+  dashSheet.getRange(c.WEEK).setValue(d.WEEK);
+  dashSheet.getRange(c.COMPARISON).setValue(d.COMPARISON);
+  dashSheet.getRange(c.CLIENT).setValue(d.CLIENT);
+  dashSheet.getRange(c.SERVICE).setValue(d.SERVICE);
+  dashSheet.getRange(c.DELIVERABLE).setValue(d.DELIVERABLE);
+  dashSheet.getRange(c.ASSIGNED_TO).setValue(d.ASSIGNED_TO);
+  dashSheet.getRange(c.ASSIST).setValue(d.ASSIST);
+
+  SpreadsheetApp.flush();
+}
+
+/**
+ * Exports a single worksheet as an A4 Landscape PDF fitted cleanly to page width
+ */
+function exportSheetAsA4Pdf_(ss, sheet, fileName) {
+  const ssId = ss.getId();
+  const sheetId = sheet.getSheetId();
+
+  const exportUrl =
+    'https://docs.google.com/spreadsheets/d/' + ssId + '/export?' +
+    'format=pdf' +
+    '&gid=' + sheetId +
+    '&size=A4' +              // A4 paper size
+    '&portrait=false' +       // Landscape orientation so wide dashboard columns fit cleanly
+    '&fitw=true' +            // Fit all dashboard columns onto 1 page width
+    '&sheetnames=false' +
+    '&printtitle=false' +
+    '&pagenumbers=false' +
+    '&gridlines=false' +
+    '&fzr=false' +
+    '&top_margin=0.35' +
+    '&bottom_margin=0.35' +
+    '&left_margin=0.35' +
+    '&right_margin=0.35';
+
+  const response = UrlFetchApp.fetch(exportUrl, {
+    headers: {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken()
+    },
+    muteHttpExceptions: true
+  });
+
+  if (response.getResponseCode() !== 200) {
+    throw new Error('PDF export failed (HTTP ' + response.getResponseCode() + '): ' + response.getContentText());
+  }
+
+  return response.getBlob().setName(fileName);
+}
+
+/**
+ * Run once (from menu or Apps Script editor) to schedule daily execution at 8:00 PM IST
+ */
+function createDaily8PMTrigger() {
+  // Remove any existing snapshot triggers to prevent duplicates
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'sendDailyDashboardSnapshot') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+
+  // Schedule daily run between 8:00 PM and 9:00 PM IST
+  ScriptApp.newTrigger('sendDailyDashboardSnapshot')
+    .timeBased()
+    .atHour(20)
+    .everyDays(1)
+    .inTimezone(SNAPSHOT_CONFIG.TIMEZONE)
+    .create();
+
+  SpreadsheetApp.getUi().alert('Scheduled! Daily dashboard PDF snapshot will run every day at 8:00 PM IST.');
+}
+
+
+// ============================================================================
+// KUNDAN & ASSOCIATES — VALUE-ADD AUTOMATION SUITE (POINTS 1, 4 & 5)
+// ============================================================================
+const KUNDAN_OPS_CONFIG = {
+  OPS_SHEET: 'OpsCentral',
+  EMP_SHEET: '_employee_master_',
+  CLIENT_SHEET: '_client_master_',
+  WORK_SHEET: '_nature_of_work_',
+  AUDIT_SHEET: '_hygiene_audit_',
+  ADMIN_EMAIL: 'admin@cskundan.com',
+  TIMEZONE: 'Asia/Kolkata',
+  DUE_SOON_DAYS: 3,
+  // 1-based column indices in OpsCentral
+  COL: {
+    TASK_ID: 1,         // A
+    CLIENT_NAME: 2,     // B
+    COMPANY_POC: 3,     // C
+    SERVICE: 4,         // D
+    DELIVERABLE: 5,     // E
+    NOTES: 6,           // F
+    ASSIGNED_TO: 7,     // G
+    ASSIST: 8,          // H
+    REVIEWER: 9,        // I
+    REVIEW_STATUS: 10,  // J
+    FEES_QUOTE: 11,     // K
+    FEE_STATUS: 12,     // L
+    CHALLAN_FEES: 13,   // M
+    INVOICE_NO: 14,     // N
+    START_DATE: 15,     // O
+    END_DATE: 16,       // P
+    DUE_DATE: 17,       // Q
+    DAYS_ELAPSED: 18,   // R
+    PRIORITY: 19,       // S
+    TASK_STATUS: 20,    // T
+    DRIVE_LOC: 21,      // U
+    HOURS_SPENT: 22,    // V
+    KEY_ACHIEVE: 23,    // W
+    BLOCKERS: 24,       // X
+    STD_HOURS: 27,      // AA
+    START_TS: 28,       // AB
+    END_TS: 29          // AC
+  }
+};
+
+/**
+ * Updated Menu (merges your existing actions + Points 1, 4, and 5)
+ */
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('⚡ Automation⚡')
+    .addItem('1. Generate Client Folders', 'createClientFolderStructure')
+    // .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
+    // .addSeparator()
+    .addItem('2. Send Daily Dashboard PDF Now', 'sendDailyDashboardSnapshot')
+    // .addItem('4. Setup 8:00 PM IST Daily PDF Trigger', 'createDaily8PMTrigger')
+    // .addSeparator()
+    .addItem('3. Send Due-Date & Missing-Deadline Alerts Now', 'sendDueDateEscalationDigest')
+    // .addItem('6. Setup 9:00 AM IST Due-Date Alert Trigger', 'createDaily9AMDueDateTrigger')
+    // .addSeparator()
+    .addItem('4. Generate Client Delivery Summary Drafts (Gmail)', 'createClientDeliverySummaryDrafts')
+    .addItem('5. Run Data Hygiene & Guardrail Audit', 'runDataHygieneAudit')
+    .addToUi();
+}
+
+// ============================================================================
+// POINT 1: AUTOMATED DUE-DATE & MISSING-DEADLINE ESCALATION ALERTS (9:00 AM IST)
+// ============================================================================
+function sendDueDateEscalationDigest() {
+  const tz = KUNDAN_OPS_CONFIG.TIMEZONE;
+  const now = new Date();
+  if (Utilities.formatDate(now, tz, 'EEE') === 'Sun') {
+    Logger.log('Skipping due-date alert digest on Sunday.');
+    return;
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const opsSheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.OPS_SHEET);
+  const empMap = getEmployeeEmailMap_(ss);
+  const C = KUNDAN_OPS_CONFIG.COL;
+
+  const lastRow = opsSheet.getLastRow();
+  if (lastRow < 2) return;
+  const data = opsSheet.getRange(2, 1, lastRow - 1, 29).getValues();
+
+  const todayMidnight = parseLocalMidnight_(Utilities.formatDate(now, tz, 'yyyy-MM-dd'));
+  const soonCutoff = new Date(todayMidnight.getTime() + KUNDAN_OPS_CONFIG.DUE_SOON_DAYS * 86400000);
+
+  const overdue = [];
+  const dueSoon = [];
+  const missingDue = [];
+  const byEmployee = {};
+
+  data.forEach(row => {
+    const taskId = String(row[C.TASK_ID - 1] || '').trim();
+    const client = String(row[C.CLIENT_NAME - 1] || '').trim();
+    const status = String(row[C.TASK_STATUS - 1] || '').trim();
+    if (!taskId || !client || status === 'Completed') return;
+
+    const item = {
+      taskId: taskId,
+      client: client,
+      service: String(row[C.SERVICE - 1] || '').trim(),
+      deliverable: String(row[C.DELIVERABLE - 1] || '').trim(),
+      assignedTo: String(row[C.ASSIGNED_TO - 1] || 'Unassigned').trim(),
+      priority: String(row[C.PRIORITY - 1] || 'Medium').trim(),
+      status: status || 'Not Started',
+      dueRaw: row[C.DUE_DATE - 1]
+    };
+
+    let bucket = null;
+    if (!item.dueRaw || String(item.dueRaw).trim() === '') {
+      item.dueLabel = 'Missing';
+      missingDue.push(item);
+      bucket = 'Missing Deadline';
+    } else {
+      const dueDate = parseSheetDate_(item.dueRaw);
+      if (!dueDate) {
+        item.dueLabel = String(item.dueRaw);
+        missingDue.push(item);
+        bucket = 'Invalid / Missing Deadline';
+      } else {
+        item.dueLabel = Utilities.formatDate(dueDate, tz, 'dd MMM yyyy');
+        if (dueDate < todayMidnight) {
+          overdue.push(item);
+          bucket = 'OVERDUE';
+        } else if (dueDate <= soonCutoff) {
+          dueSoon.push(item);
+          bucket = 'Due Within 3 Days';
+        }
+      }
+    }
+
+    if (bucket) {
+      item.bucket = bucket;
+      if (!byEmployee[item.assignedTo]) byEmployee[item.assignedTo] = [];
+      byEmployee[item.assignedTo].push(item);
+    }
+  });
+
+  if (overdue.length === 0 && dueSoon.length === 0 && missingDue.length === 0) {
+    Logger.log('All open tasks have valid future due dates. No alert needed.');
+    return;
+  }
+
+  const displayDate = Utilities.formatDate(now, tz, 'dd MMM yyyy');
+
+  // 1. Send full executive digest to Admin
+  const adminHtml = buildEscalationHtml_(
+    `Kundan & Associates • Daily Deadline & Compliance Watchlist (${displayDate})`,
+    overdue,
+    dueSoon,
+    missingDue
+  );
+  MailApp.sendEmail({
+    to: KUNDAN_OPS_CONFIG.ADMIN_EMAIL,
+    subject: `⚠️ Compliance Watchlist (${displayDate}): ${overdue.length} Overdue | ${dueSoon.length} Due Soon | ${missingDue.length} Missing Due Date`,
+    htmlBody: adminHtml
+  });
+
+  // 2. Send personalized task alerts to each active staff member
+  Object.keys(byEmployee).forEach(empName => {
+    const email = empMap[empName.toLowerCase()];
+    if (!email || email.toLowerCase() === KUNDAN_OPS_CONFIG.ADMIN_EMAIL.toLowerCase()) return;
+
+    const items = byEmployee[empName];
+    const empOverdue = items.filter(i => i.bucket === 'OVERDUE');
+    const empSoon = items.filter(i => i.bucket === 'Due Within 3 Days');
+    const empMissing = items.filter(i => i.bucket.indexOf('Missing') !== -1);
+
+    const empHtml = buildEscalationHtml_(
+      `Hi ${empName} • Your Task Deadlines & Missing Due Dates (${displayDate})`,
+      empOverdue,
+      empSoon,
+      empMissing
+    );
+    MailApp.sendEmail({
+      to: email,
+      subject: `📌 Action Required (${displayDate}): ${items.length} Task(s) Need Deadline Attention`,
+      htmlBody: empHtml
+    });
+  });
+}
+
+function createDaily9AMDueDateTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'sendDueDateEscalationDigest') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  ScriptApp.newTrigger('sendDueDateEscalationDigest')
+    .timeBased()
+    .atHour(9)
+    .everyDays(1)
+    .inTimezone(KUNDAN_OPS_CONFIG.TIMEZONE)
+    .create();
+
+  SpreadsheetApp.getUi().alert('Scheduled! Daily deadline escalation alerts will run every day at 9:00 AM IST (excluding Sundays).');
+}
+
+// ============================================================================
+// POINT 4: CLIENT DELIVERY SUMMARY DRAFTS IN GMAIL
+// ============================================================================
+function createClientDeliverySummaryDrafts() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const opsSheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.OPS_SHEET);
+  const clientMap = getClientMasterMap_(ss);
+  const C = KUNDAN_OPS_CONFIG.COL;
+  const tz = KUNDAN_OPS_CONFIG.TIMEZONE;
+  const displayDate = Utilities.formatDate(new Date(), tz, 'dd MMM yyyy');
+
+  const lastRow = opsSheet.getLastRow();
+  if (lastRow < 2) return;
+  const data = opsSheet.getRange(2, 1, lastRow - 1, 24).getValues();
+
+  const grouped = {};
+  data.forEach(row => {
+    const taskId = String(row[C.TASK_ID - 1] || '').trim();
+    const client = String(row[C.CLIENT_NAME - 1] || '').trim();
+    const status = String(row[C.TASK_STATUS - 1] || '').trim();
+    if (!taskId || !client || !status) return;
+
+    if (!grouped[client]) {
+      grouped[client] = { completed: [], active: [], waiting: [] };
+    }
+    const entry = {
+      taskId: taskId,
+      service: String(row[C.SERVICE - 1] || '').trim(),
+      deliverable: String(row[C.DELIVERABLE - 1] || '').trim(),
+      status: status,
+      dueRaw: row[C.DUE_DATE - 1],
+      notes: String(row[C.NOTES - 1] || '').trim()
+    };
+
+    if (status === 'Completed') grouped[client].completed.push(entry);
+    else if (status === 'Waiting on Client') grouped[client].waiting.push(entry);
+    else grouped[client].active.push(entry);
+  });
+
+  let draftsCreated = 0;
+  let skippedNoEmail = 0;
+
+  Object.keys(grouped).forEach(client => {
+    const info = clientMap[client.toLowerCase()];
+    if (!info || !info.email) {
+      skippedNoEmail++;
+      return;
+    }
+
+    const g = grouped[client];
+    if (g.completed.length === 0 && g.active.length === 0 && g.waiting.length === 0) return;
+
+    const pocName = info.poc || 'Sir/Madam';
+    const subject = `Status Update: Compliance & Secretarial Deliverables – ${client} (${displayDate})`;
+
+    const formatList = (arr) =>
+      arr.length === 0
+        ? '  • None at this time\n'
+        : arr.map(t => {
+            const due = t.dueRaw ? ` | Due: ${formatAnyDate_(t.dueRaw, tz)}` : '';
+            return `  • [${t.taskId}] ${t.deliverable} (${t.service}) — ${t.status}${due}`;
+          }).join('\n') + '\n';
+
+    const body =
+      `Dear ${pocName},\n\n` +
+      `Greetings from Kundan & Associates.\n\n` +
+      `Please find below the current status summary of ongoing and completed assignments for ${client} as of ${displayDate}:\n\n` +
+      `1. ACTION / INFORMATION AWAITED FROM YOUR END (${g.waiting.length})\n` +
+      formatList(g.waiting) + `\n` +
+      `2. WORK IN PROGRESS / UNDER REVIEW (${g.active.length})\n` +
+      formatList(g.active) + `\n` +
+      `3. COMPLETED DELIVERABLES (${g.completed.length})\n` +
+      formatList(g.completed) + `\n` +
+      `Kindly share any pending documents/confirmations listed under Section 1 so we can ensure timely statutory filings.\n\n` +
+      `Warm regards,\n` +
+      `Kundan & Associates\n`;
+
+    GmailApp.createDraft(info.email, subject, body, {
+      cc: KUNDAN_OPS_CONFIG.ADMIN_EMAIL
+    });
+    draftsCreated++;
+  });
+
+  SpreadsheetApp.getUi().alert(
+    `Client Summary Drafts Complete!\n\n` +
+    `• Gmail Drafts Created: ${draftsCreated}\n` +
+    `• Clients Skipped (No SPOC Email in _client_master_): ${skippedNoEmail}\n\n` +
+    `Open Gmail → Drafts to review and send.`
+  );
+}
+
+// ============================================================================
+// POINT 5: DATA HYGIENE & INPUT GUARDRAIL VALIDATOR
+// ============================================================================
+function runDataHygieneAudit() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const opsSheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.OPS_SHEET);
+  const validPairs = getValidServiceDeliverableSet_(ss);
+  const C = KUNDAN_OPS_CONFIG.COL;
+
+  const lastRow = opsSheet.getLastRow();
+  if (lastRow < 2) return;
+  const data = opsSheet.getRange(2, 1, lastRow - 1, 29).getValues();
+
+  const findings = [];
+
+  data.forEach((row, idx) => {
+    const rowNum = idx + 2;
+    const taskId = String(row[C.TASK_ID - 1] || '').trim();
+    const client = String(row[C.CLIENT_NAME - 1] || '').trim();
+    const service = String(row[C.SERVICE - 1] || '').trim();
+    const deliverable = String(row[C.DELIVERABLE - 1] || '').trim();
+    const assigned = String(row[C.ASSIGNED_TO - 1] || '').trim();
+    const startDate = row[C.START_DATE - 1];
+    const endDate = row[C.END_DATE - 1];
+    const dueDate = row[C.DUE_DATE - 1];
+    const status = String(row[C.TASK_STATUS - 1] || '').trim();
+    const hours = Number(row[C.HOURS_SPENT - 1] || 0);
+    const achievement = String(row[C.KEY_ACHIEVE - 1] || '').trim();
+    const startTs = row[C.START_TS - 1];
+
+    // Skip completely empty template rows
+    if (!client && !service && !deliverable && !status) return;
+
+    const issues = [];
+    if (!client) issues.push('Missing Client Name');
+    if (!assigned) issues.push('Unassigned Task (Missing Assigned To)');
+    if (service && deliverable && validPairs.size > 0) {
+      const key = `${service.toLowerCase()}||${deliverable.toLowerCase()}`;
+      if (!validPairs.has(key)) {
+        issues.push(`Deliverable "${deliverable}" does not match Service "${service}"`);
+      }
+    }
+    if (status && status !== 'Completed' && (!dueDate || String(dueDate).trim() === '')) {
+      issues.push('Open Task Missing Due Date');
+    }
+    if (status === 'Completed') {
+      if (!endDate) issues.push('Completed Task Missing End Date');
+      // if (!achievement) issues.push('Completed Task Missing Key Achievement');
+    }
+    if (hours > 0 && !startDate && !startTs) {
+      issues.push('Hours Logged Without Start Date/Timestamp');
+    }
+
+    if (issues.length > 0) {
+      findings.push([rowNum, taskId || `Row ${rowNum}`, client || '—', assigned || 'Unassigned', status || 'Blank', issues.join('; ')]);
+    }
+  });
+
+  // Write audit report to _hygiene_audit_ sheet
+  let auditSheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.AUDIT_SHEET);
+  if (!auditSheet) {
+    auditSheet = ss.insertSheet(KUNDAN_OPS_CONFIG.AUDIT_SHEET);
+  }
+  auditSheet.clear();
+  const headers = ['OpsCentral Row', 'TaskID', 'Client Name', 'Assigned To', 'Task Status', 'Hygiene Issues Found'];
+  auditSheet.getRange(1, 1, 1, headers.length)
+    .setValues([headers])
+    .setBackground('#143264')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  auditSheet.setFrozenRows(1);
+
+  if (findings.length > 0) {
+    auditSheet.getRange(2, 1, findings.length, headers.length).setValues(findings);
+    auditSheet.autoResizeColumns(1, headers.length);
+  }
+
+  SpreadsheetApp.getUi().alert(
+    `Data Hygiene Audit Complete!\n\n` +
+    `• Rows with Input/Completeness Issues: ${findings.length}\n` +
+    `• Full row-by-row report saved in tab: "${KUNDAN_OPS_CONFIG.AUDIT_SHEET}"`
+  );
+}
+
+// ============================================================================
+// INTERNAL HELPERS
+// ============================================================================
+function getEmployeeEmailMap_(ss) {
+  const sheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.EMP_SHEET);
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
+  rows.forEach(r => {
+    const name = String(r[0] || '').trim();
+    const email = String(r[1] || '').trim();
+    const status = String(r[2] || '').trim();
+    if (name && email && status.toLowerCase() === 'active') {
+      map[name.toLowerCase()] = email;
+    }
+  });
+  return map;
+}
+
+function getClientMasterMap_(ss) {
+  const sheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.CLIENT_SHEET);
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues();
+  rows.forEach(r => {
+    const name = String(r[0] || '').trim();
+    const email = String(r[1] || '').trim();
+    const poc = String(r[4] || '').trim();
+    if (name) {
+      map[name.toLowerCase()] = { email: email, poc: poc };
+    }
+  });
+  return map;
+}
+
+function getValidServiceDeliverableSet_(ss) {
+  const sheet = ss.getSheetByName(KUNDAN_OPS_CONFIG.WORK_SHEET);
+  const set = new Set();
+  if (!sheet || sheet.getLastRow() < 2) return set;
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+  rows.forEach(r => {
+    const s = String(r[0] || '').trim().toLowerCase();
+    const d = String(r[1] || '').trim().toLowerCase();
+    if (s && d) set.add(`${s}||${d}`);
+  });
+  return set;
+}
+
+function parseLocalMidnight_(yyyyMmDd) {
+  const p = yyyyMmDd.split('-').map(Number);
+  return new Date(p[0], p[1] - 1, p[2], 0, 0, 0, 0);
+}
+
+function parseSheetDate_(val) {
+  if (val instanceof Date && !isNaN(val)) {
+    return new Date(val.getFullYear(), val.getMonth(), val.getDate(), 0, 0, 0, 0);
+  }
+  const str = String(val).trim();
+  const iso = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), 0, 0, 0, 0);
+  const parsed = new Date(str);
+  return isNaN(parsed) ? null : new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate(), 0, 0, 0, 0);
+}
+
+function formatAnyDate_(val, tz) {
+  const d = parseSheetDate_(val);
+  return d ? Utilities.formatDate(d, tz, 'dd MMM yyyy') : String(val);
+}
+
+function buildEscalationHtml_(heading, overdue, dueSoon, missingDue) {
+  const renderSection = (title, badgeColor, list) => {
+    if (list.length === 0) return '';
+    const rows = list.map(i =>
+      `<tr>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;"><b>${i.taskId}</b></td>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;">${i.client}</td>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;">${i.deliverable}</td>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;">${i.assignedTo}</td>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;">${i.status}</td>
+        <td style="padding:6px 10px;border:1px solid #e2e8f0;color:${badgeColor};font-weight:bold;">${i.dueLabel}</td>
+      </tr>`
+    ).join('');
+
+    return `
+      <h3 style="color:#143264;margin:18px 0 8px 0;border-left:4px solid ${badgeColor};padding-left:8px;">
+        ${title} (${list.length})
+      </h3>
+      <table style="border-collapse:collapse;width:100%;font-size:13px;">
+        <thead>
+          <tr style="background:#143264;color:#ffffff;text-align:left;">
+            <th style="padding:7px 10px;border:1px solid #143264;">TaskID</th>
+            <th style="padding:7px 10px;border:1px solid #143264;">Client</th>
+            <th style="padding:7px 10px;border:1px solid #143264;">Deliverable</th>
+            <th style="padding:7px 10px;border:1px solid #143264;">Assigned To</th>
+            <th style="padding:7px 10px;border:1px solid #143264;">Status</th>
+            <th style="padding:7px 10px;border:1px solid #143264;">Due Date</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  };
+
+  return `
+    <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:820px;">
+      <div style="background:#143264;color:#ffffff;padding:14px 18px;border-bottom:4px solid #78b833;">
+        <h2 style="margin:0;font-size:16px;">${heading}</h2>
+      </div>
+      ${renderSection('Overdue Tasks (Immediate Action)', '#dc2626', overdue)}
+      ${renderSection('Due Within Next 3 Days', '#d97706', dueSoon)}
+      ${renderSection('Open Tasks Missing Due Date', '#475569', missingDue)}
+      <p style="font-size:12px;color:#64748b;margin-top:18px;">
+        Automated Compliance Watchlist • Kundan & Associates Delivery Tracker
+      </p>
+    </div>`;
 }
