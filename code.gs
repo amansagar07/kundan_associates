@@ -1,5 +1,5 @@
 // ============================================================================
-// 1. 1-CLICK BULK CLIENT FOLDER GENERATOR (50 Clients x 9 Services)
+// 1. 1-CLICK BULK CLIENT FOLDER GENERATOR (Dynamic Services & Deliverables)
 // ============================================================================
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
@@ -14,24 +14,19 @@ function onOpen() {
 
 function createClientFolderStructure() {
   const PARENT_FOLDER_ID = '1np63FeqV6ogmHcekSIwNKbHcpe7jELva'.trim();
-
-  const SERVICE_FOLDERS = [
-    '01_Companies_Act_Related_Work',
-    '02_Accounting_&_Finance',
-    '03_GST',
-    '04_Income_Tax',
-    '05_Labour_Law_Compliances',
-    '06_MSME_DPIIT_FSSAI',
-    '07_Trademark_Registrations',
-    '08_Digital_Signature_Certificate',
-    '09_Miscellaneous_Registration'
-  ];
+  const WORK_SHEET_NAME = '_nature_of_work_';
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = ss.getSheetByName('_client_master_');
+  const workSheet = ss.getSheetByName(WORK_SHEET_NAME);
 
   if (!sheet) {
     SpreadsheetApp.getUi().alert('Error: Please create a tab named "_client_master_" first.');
+    return;
+  }
+
+  if (!workSheet) {
+    SpreadsheetApp.getUi().alert('Error: Please create a tab named "' + WORK_SHEET_NAME + '" first.');
     return;
   }
 
@@ -44,6 +39,12 @@ function createClientFolderStructure() {
       'Active User: ' + Session.getActiveUser().getEmail() + '\n' +
       'Technical Details: ' + e.message
     );
+    return;
+  }
+
+  const folderTree = buildDynamicFolderTree_(workSheet);
+  if (folderTree.length === 0) {
+    SpreadsheetApp.getUi().alert('No services/deliverables found starting at row 2 in ' + WORK_SHEET_NAME + '.');
     return;
   }
 
@@ -72,8 +73,13 @@ function createClientFolderStructure() {
       clientFolder = parentFolder.createFolder(clientName);
       clientFolderUrl = clientFolder.getUrl();
 
-      for (let j = 0; j < SERVICE_FOLDERS.length; j++) {
-        clientFolder.createFolder(SERVICE_FOLDERS[j]);
+      for (let j = 0; j < folderTree.length; j++) {
+        const svcItem = folderTree[j];
+        const serviceFolder = clientFolder.createFolder(svcItem.folderName);
+
+        for (let k = 0; k < svcItem.deliverables.length; k++) {
+          serviceFolder.createFolder(svcItem.deliverables[k]);
+        }
       }
 
       sheet.getRange(i + 2, 3).setValue(clientFolderUrl);
@@ -82,6 +88,7 @@ function createClientFolderStructure() {
       const match = existingUrl.match(/[-\w]{25,}/);
       if (match) {
         clientFolder = DriveApp.getFolderById(match[0]);
+        syncDynamicSubfolders_(clientFolder, folderTree);
       }
     }
 
@@ -112,6 +119,97 @@ function createClientFolderStructure() {
   }
 
   SpreadsheetApp.getUi().alert('Done! Processed folders for ' + processedCount + ' clients.');
+}
+
+function buildDynamicFolderTree_(workSheet) {
+  const lastRow = workSheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  const rows = workSheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  const serviceOrder = [];
+  const serviceMap = {};
+
+  for (let i = 0; i < rows.length; i++) {
+    const service = String(rows[i][0] || '').trim();
+    const deliverable = String(rows[i][1] || '').trim();
+    if (!service) continue;
+
+    if (!serviceMap[service]) {
+      serviceMap[service] = {
+        deliverables: [],
+        seen: new Set()
+      };
+      serviceOrder.push(service);
+    }
+
+    if (deliverable) {
+      const key = deliverable.toLowerCase();
+      if (!serviceMap[service].seen.has(key)) {
+        serviceMap[service].seen.add(key);
+        serviceMap[service].deliverables.push(deliverable);
+      }
+    }
+  }
+
+  const svcPad = serviceOrder.length >= 100 ? 3 : 2;
+
+  return serviceOrder.map((svcName, sIdx) => {
+    const svcPrefix = String(sIdx + 1).padStart(svcPad, '0') + '_';
+    const svcFolderName = svcPrefix + formatUnderscoreFolderName_(svcName);
+
+    const rawDelivs = serviceMap[svcName].deliverables;
+    const delivPad = rawDelivs.length >= 100 ? 3 : 2;
+    const delivFolderNames = rawDelivs.map((delivName, dIdx) => {
+      const delivPrefix = String(dIdx + 1).padStart(delivPad, '0') + '_';
+      return delivPrefix + formatUnderscoreFolderName_(delivName);
+    });
+
+    return {
+      folderName: svcFolderName,
+      deliverables: delivFolderNames
+    };
+  });
+}
+
+function formatUnderscoreFolderName_(label) {
+  return String(label || '')
+    .trim()
+    .replace(/[\/\\:*?"<>|]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function syncDynamicSubfolders_(clientFolder, folderTree) {
+  const existingSvcFolders = {};
+  const svcIter = clientFolder.getFolders();
+  while (svcIter.hasNext()) {
+    const f = svcIter.next();
+    existingSvcFolders[f.getName()] = f;
+  }
+
+  for (let j = 0; j < folderTree.length; j++) {
+    const svcItem = folderTree[j];
+    let serviceFolder = existingSvcFolders[svcItem.folderName];
+    if (!serviceFolder) {
+      serviceFolder = clientFolder.createFolder(svcItem.folderName);
+      existingSvcFolders[svcItem.folderName] = serviceFolder;
+    }
+
+    const existingDelivFolders = new Set();
+    const delivIter = serviceFolder.getFolders();
+    while (delivIter.hasNext()) {
+      existingDelivFolders.add(delivIter.next().getName());
+    }
+
+    for (let k = 0; k < svcItem.deliverables.length; k++) {
+      const delivName = svcItem.deliverables[k];
+      if (!existingDelivFolders.has(delivName)) {
+        serviceFolder.createFolder(delivName);
+        existingDelivFolders.add(delivName);
+      }
+    }
+  }
 }
 
 
