@@ -1,124 +1,294 @@
 // ============================================================================
-// 1. 1-CLICK BULK CLIENT FOLDER GENERATOR (Dynamic Services & Deliverables)
+// 1. RESUMABLE BULK CLIENT FOLDER GENERATOR (FY + Services + Deliverables)
 // ============================================================================
+const FOLDER_GEN_CONFIG = Object.freeze({
+  PARENT_FOLDER_ID: '1np63FeqV6ogmHcekSIwNKbHcpe7jELva', // Active Clients (Shared Drive)
+  CLIENT_SHEET_NAME: '_client_master_',
+  WORK_SHEET_NAME: '_nature_of_work_',
+  FY_FOLDERS: ['2025-26', '2026-27', '2027-28', 'Archived'],
+  CLIENTS_PER_RUN: 8,          // Tune down to 5 if you have 150+ deliverables/client
+  BATCH_SIZE: 20,              // Concurrent Drive API v3 calls per chunk
+  MAX_RETRIES: 3,
+  PROP_NEXT_ROW: 'FOLDER_GEN_NEXT_ROW',
+  DRIVE_API_BASE: 'https://www.googleapis.com/drive/v3/files'
+});
+
 function onOpen() {
-  const ui = SpreadsheetApp.getUi();
-  ui.createMenu('⚡ Automation⚡')
-    .addItem('1. Generate Client Folders', 'createClientFolderStructure')
+  SpreadsheetApp.getUi()
+    .createMenu('⚡ Automation⚡')
+    .addItem('1. Generate Client Folders (Next Batch)', 'createClientFolderStructure')
+    .addItem('1b. Reset Folder Batch Checkpoint', 'resetFolderGenCheckpoint')
     .addSeparator()
     .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
-    // .addSeparator()
-    // .addItem('3. Recalculate Hours Spent (Excl. Paused)', 'recalculateExistingHoursSpent')
     .addToUi();
 }
 
+function resetFolderGenCheckpoint() {
+  PropertiesService.getDocumentProperties().deleteProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW);
+  SpreadsheetApp.getUi().alert('Checkpoint reset. Next run will start from row 2.');
+}
+
 function createClientFolderStructure() {
-  const PARENT_FOLDER_ID = '1np63FeqV6ogmHcekSIwNKbHcpe7jELva'.trim();
-  const WORK_SHEET_NAME = '_nature_of_work_';
-
+  const ui = SpreadsheetApp.getUi();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName('_client_master_');
-  const workSheet = ss.getSheetByName(WORK_SHEET_NAME);
+  const clientSheet = ss.getSheetByName(FOLDER_GEN_CONFIG.CLIENT_SHEET_NAME);
+  const workSheet = ss.getSheetByName(FOLDER_GEN_CONFIG.WORK_SHEET_NAME);
 
-  if (!sheet) {
-    SpreadsheetApp.getUi().alert('Error: Please create a tab named "_client_master_" first.');
-    return;
-  }
-
-  if (!workSheet) {
-    SpreadsheetApp.getUi().alert('Error: Please create a tab named "' + WORK_SHEET_NAME + '" first.');
-    return;
-  }
-
-  let parentFolder;
-  try {
-    parentFolder = DriveApp.getFolderById(PARENT_FOLDER_ID);
-  } catch (e) {
-    SpreadsheetApp.getUi().alert(
-      'Cannot access folder.\n\n' +
-      'Active User: ' + Session.getActiveUser().getEmail() + '\n' +
-      'Technical Details: ' + e.message
-    );
+  if (!clientSheet || !workSheet) {
+    ui.alert('Missing required tab(s): "_client_master_" and "_nature_of_work_".');
     return;
   }
 
   const folderTree = buildDynamicFolderTree_(workSheet);
-  if (folderTree.length === 0) {
-    SpreadsheetApp.getUi().alert('No services/deliverables found starting at row 2 in ' + WORK_SHEET_NAME + '.');
+  if (!folderTree.length) {
+    ui.alert('No services or deliverables found in ' + FOLDER_GEN_CONFIG.WORK_SHEET_NAME + '.');
     return;
   }
 
-  const lastRow = sheet.getLastRow();
+  const lastRow = clientSheet.getLastRow();
   if (lastRow < 2) {
-    SpreadsheetApp.getUi().alert('No client names found starting at row 2 in _client_master_.');
+    ui.alert('No client rows found starting at row 2.');
     return;
   }
 
-  const dataRange = sheet.getRange(2, 1, lastRow - 1, 4);
-  const data = dataRange.getValues();
-  let processedCount = 0;
+  const props = PropertiesService.getDocumentProperties();
+  let startRow = Number(props.getProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW) || 2);
+  if (startRow < 2) startRow = 2;
 
-  for (let i = 0; i < data.length; i++) {
-    const clientName = data[i][0].toString().trim();
-    const spocEmail = data[i][1].toString().trim();
-    const existingUrl = data[i][2].toString().trim();
-    const status = data[i][3].toString().trim();
-
-    if (!clientName) continue;
-
-    let clientFolder;
-    let clientFolderUrl = existingUrl;
-
-    if (status !== 'Created') {
-      clientFolder = parentFolder.createFolder(clientName);
-      clientFolderUrl = clientFolder.getUrl();
-
-      for (let j = 0; j < folderTree.length; j++) {
-        const svcItem = folderTree[j];
-        const serviceFolder = clientFolder.createFolder(svcItem.folderName);
-
-        for (let k = 0; k < svcItem.deliverables.length; k++) {
-          serviceFolder.createFolder(svcItem.deliverables[k]);
-        }
-      }
-
-      sheet.getRange(i + 2, 3).setValue(clientFolderUrl);
-      sheet.getRange(i + 2, 4).setValue('Created');
-    } else if (existingUrl) {
-      const match = existingUrl.match(/[-\w]{25,}/);
-      if (match) {
-        clientFolder = DriveApp.getFolderById(match[0]);
-        syncDynamicSubfolders_(clientFolder, folderTree);
-      }
-    }
-
-    /*
-    // Optional SPOC sharing disabled by preference
-    if (clientFolder && spocEmail && spocEmail.includes('@')) {
-      try {
-        Drive.Permissions.insert(
-          { role: 'reader', type: 'user', value: spocEmail },
-          clientFolder.getId(),
-          { supportsAllDrives: true, sendNotificationEmails: false }
-        );
-      } catch (permErr) {
-        try {
-          clientFolder.addViewer(spocEmail);
-        } catch (fallbackErr) {
-          SpreadsheetApp.getUi().alert(
-            'Folder created for ' + clientName + ', but could not share with ' + spocEmail + '.\n' +
-            'Reason: ' + fallbackErr.message
-          );
-        }
-      }
-    }
-    */
-
-    SpreadsheetApp.flush();
-    processedCount++;
+  if (startRow > lastRow) {
+    props.deleteProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW);
+    ui.alert('All clients in _client_master_ are already processed.');
+    return;
   }
 
-  SpreadsheetApp.getUi().alert('Done! Processed folders for ' + processedCount + ' clients.');
+  const endRow = Math.min(lastRow, startRow + FOLDER_GEN_CONFIG.CLIENTS_PER_RUN - 1);
+  const numRows = endRow - startRow + 1;
+
+  const token = ScriptApp.getOAuthToken();
+  const parentId = FOLDER_GEN_CONFIG.PARENT_FOLDER_ID.trim();
+  const parentMeta = assertFolderAccessible_(parentId, token);
+
+  const range = clientSheet.getRange(startRow, 1, numRows, 4);
+  const rows = range.getValues();
+  const existingRootMap = listChildFolderMap_(parentId, token);
+
+  const batchClients = [];
+  for (let i = 0; i < rows.length; i++) {
+    const rawName = String(rows[i][0] || '').trim();
+    if (!rawName) continue;
+
+    const url = String(rows[i][2] || '').trim();
+    const status = String(rows[i][3] || '').trim();
+    const safeName = formatUnderscoreFolderName_(rawName) || rawName;
+    const isFresh = status !== 'Created' || !url;
+
+    batchClients.push({
+      rowOffset: i,
+      rawName: rawName,
+      safeName: safeName,
+      url: url,
+      status: status,
+      isFresh: isFresh,
+      id: isFresh ? '' : extractDriveId_(url)
+    });
+  }
+
+  if (!batchClients.length) {
+    advanceCheckpoint_(props, endRow, lastRow, ui, 'Rows ' + startRow + '-' + endRow + ' had no client names.');
+    return;
+  }
+
+  // Level 1: Client root folders
+  const needRoot = batchClients.filter(c => !c.id);
+  if (needRoot.length) {
+    const rootTasks = needRoot.map(c => ({
+      name: existingRootMap[c.safeName.toLowerCase()] ? c.rawName : c.safeName,
+      parentId: parentId,
+      existingId: existingRootMap[c.safeName.toLowerCase()] || ''
+    }));
+    const createdIds = resolveOrCreateLevel_(rootTasks, token);
+    needRoot.forEach((c, idx) => { c.id = createdIds[idx]; });
+  }
+
+  // Level 2: FY folders (2025-26, 2026-27, 2027-28, Archived)
+  const fyTasks = [];
+  const fyOwners = [];
+  batchClients.forEach(c => {
+    const existingFy = c.isFresh ? {} : listChildFolderMap_(c.id, token);
+    FOLDER_GEN_CONFIG.FY_FOLDERS.forEach(fy => {
+      fyTasks.push({
+        name: fy,
+        parentId: c.id,
+        existingId: existingFy[fy.toLowerCase()] || ''
+      });
+      fyOwners.push(c);
+    });
+  });
+  const fyIds = resolveOrCreateLevel_(fyTasks, token);
+
+  // Level 3: Service folders under each FY folder
+  const svcTasks = [];
+  const svcDeliverables = [];
+  fyIds.forEach((fyId, idx) => {
+    const isFreshClient = fyOwners[idx].isFresh;
+    const existingSvc = isFreshClient ? {} : listChildFolderMap_(fyId, token);
+    folderTree.forEach(svc => {
+      svcTasks.push({
+        name: svc.folderName,
+        parentId: fyId,
+        existingId: existingSvc[svc.folderName.toLowerCase()] || ''
+      });
+      svcDeliverables.push({ deliverables: svc.deliverables, isFreshClient: isFreshClient });
+    });
+  });
+  const svcIds = resolveOrCreateLevel_(svcTasks, token);
+
+  // Level 4: Deliverable folders under each Service folder
+  const delivTasks = [];
+  svcIds.forEach((svcId, idx) => {
+    const info = svcDeliverables[idx];
+    if (!info.deliverables.length) return;
+    const existingDeliv = info.isFreshClient ? {} : listChildFolderMap_(svcId, token);
+    info.deliverables.forEach(deliv => {
+      if (!existingDeliv[deliv.toLowerCase()]) {
+        delivTasks.push({ name: deliv, parentId: svcId, existingId: '' });
+      }
+    });
+  });
+  const createdDelivCount = delivTasks.length ? resolveOrCreateLevel_(delivTasks, token).length : 0;
+
+  // Write URL & Status back for this batch only
+  batchClients.forEach(c => {
+    if (!c.id) return;
+    rows[c.rowOffset][2] = 'https://drive.google.com/drive/folders/' + c.id;
+    rows[c.rowOffset][3] = 'Created';
+  });
+  range.setValues(rows);
+  SpreadsheetApp.flush();
+
+  const summary =
+    'Batch rows ' + startRow + '-' + endRow + ' complete in "' + parentMeta.name + '".\n' +
+    'New roots: ' + needRoot.length +
+    ' | FY nodes: ' + fyIds.length +
+    ' | Service nodes: ' + svcIds.length +
+    ' | Deliverables created: ' + createdDelivCount;
+
+  advanceCheckpoint_(props, endRow, lastRow, ui, summary);
+}
+
+function advanceCheckpoint_(props, endRow, lastRow, ui, message) {
+  if (endRow >= lastRow) {
+    props.deleteProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW);
+    ui.alert(message + '\n\nAll rows finished!');
+  } else {
+    props.setProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW, String(endRow + 1));
+    ui.alert(message + '\n\nNext run starts at row ' + (endRow + 1) + '.');
+  }
+}
+
+function resolveOrCreateLevel_(tasks, token) {
+  const results = new Array(tasks.length);
+  const toCreateIndices = [];
+
+  tasks.forEach((t, idx) => {
+    if (t.existingId) {
+      results[idx] = t.existingId;
+    } else {
+      toCreateIndices.push(idx);
+    }
+  });
+
+  if (!toCreateIndices.length) return results;
+
+  const chunkSize = FOLDER_GEN_CONFIG.BATCH_SIZE;
+  const endpoint = FOLDER_GEN_CONFIG.DRIVE_API_BASE + '?fields=id&supportsAllDrives=true';
+
+  for (let i = 0; i < toCreateIndices.length; i += chunkSize) {
+    const chunkIdx = toCreateIndices.slice(i, i + chunkSize);
+    let pending = chunkIdx.slice();
+    let attempt = 0;
+
+    while (pending.length) {
+      const reqs = pending.map(taskIdx => ({
+        url: endpoint,
+        method: 'post',
+        contentType: 'application/json',
+        headers: { Authorization: 'Bearer ' + token },
+        payload: JSON.stringify({
+          name: tasks[taskIdx].name,
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [tasks[taskIdx].parentId]
+        }),
+        muteHttpExceptions: true
+      }));
+
+      const responses = UrlFetchApp.fetchAll(reqs);
+      const retry = [];
+
+      responses.forEach((res, rIdx) => {
+        const taskIdx = pending[rIdx];
+        const code = res.getResponseCode();
+        if (code >= 200 && code < 300) {
+          results[taskIdx] = JSON.parse(res.getContentText()).id;
+        } else if ((code === 403 || code === 429 || code >= 500) && attempt < FOLDER_GEN_CONFIG.MAX_RETRIES) {
+          retry.push(taskIdx);
+        } else {
+          throw new Error('Drive API (' + code + ') creating "' + tasks[taskIdx].name + '": ' + res.getContentText());
+        }
+      });
+
+      if (retry.length) {
+        attempt++;
+        Utilities.sleep(600 * attempt);
+      }
+      pending = retry;
+    }
+  }
+
+  return results;
+}
+
+function assertFolderAccessible_(folderId, token) {
+  const url = FOLDER_GEN_CONFIG.DRIVE_API_BASE + '/' + encodeURIComponent(folderId) +
+    '?fields=id,name,trashed,driveId&supportsAllDrives=true';
+  const res = UrlFetchApp.fetch(url, {
+    method: 'get',
+    headers: { Authorization: 'Bearer ' + token },
+    muteHttpExceptions: true
+  });
+  if (res.getResponseCode() !== 200) {
+    throw new Error('Parent folder check failed (' + res.getResponseCode() + '): ' + res.getContentText());
+  }
+  const meta = JSON.parse(res.getContentText());
+  if (meta.trashed) throw new Error('Parent folder "' + meta.name + '" is in Trash.');
+  return meta;
+}
+
+function listChildFolderMap_(parentId, token) {
+  const map = {};
+  let pageToken = '';
+  const qBase = "'" + parentId + "' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false";
+
+  do {
+    const url = FOLDER_GEN_CONFIG.DRIVE_API_BASE +
+      '?q=' + encodeURIComponent(qBase) +
+      '&fields=nextPageToken,files(id,name)' +
+      '&pageSize=1000&includeItemsFromAllDrives=true&supportsAllDrives=true' +
+      (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+
+    const res = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() !== 200) break;
+
+    const body = JSON.parse(res.getContentText());
+    (body.files || []).forEach(f => { map[String(f.name || '').toLowerCase()] = f.id; });
+    pageToken = body.nextPageToken || '';
+  } while (pageToken);
+
+  return map;
 }
 
 function buildDynamicFolderTree_(workSheet) {
@@ -126,47 +296,35 @@ function buildDynamicFolderTree_(workSheet) {
   if (lastRow < 2) return [];
 
   const rows = workSheet.getRange(2, 1, lastRow - 1, 2).getValues();
-  const serviceOrder = [];
-  const serviceMap = {};
+  const order = [];
+  const map = {};
 
-  for (let i = 0; i < rows.length; i++) {
-    const service = String(rows[i][0] || '').trim();
-    const deliverable = String(rows[i][1] || '').trim();
-    if (!service) continue;
-
-    if (!serviceMap[service]) {
-      serviceMap[service] = {
-        deliverables: [],
-        seen: new Set()
-      };
-      serviceOrder.push(service);
+  rows.forEach(r => {
+    const svc = String(r[0] || '').trim();
+    const deliv = String(r[1] || '').trim();
+    if (!svc) return;
+    if (!map[svc]) {
+      map[svc] = { deliverables: [], seen: new Set() };
+      order.push(svc);
     }
-
-    if (deliverable) {
-      const key = deliverable.toLowerCase();
-      if (!serviceMap[service].seen.has(key)) {
-        serviceMap[service].seen.add(key);
-        serviceMap[service].deliverables.push(deliverable);
+    if (deliv) {
+      const k = deliv.toLowerCase();
+      if (!map[svc].seen.has(k)) {
+        map[svc].seen.add(k);
+        map[svc].deliverables.push(deliv);
       }
     }
-  }
+  });
 
-  const svcPad = serviceOrder.length >= 100 ? 3 : 2;
-
-  return serviceOrder.map((svcName, sIdx) => {
-    const svcPrefix = String(sIdx + 1).padStart(svcPad, '0') + '_';
-    const svcFolderName = svcPrefix + formatUnderscoreFolderName_(svcName);
-
-    const rawDelivs = serviceMap[svcName].deliverables;
-    const delivPad = rawDelivs.length >= 100 ? 3 : 2;
-    const delivFolderNames = rawDelivs.map((delivName, dIdx) => {
-      const delivPrefix = String(dIdx + 1).padStart(delivPad, '0') + '_';
-      return delivPrefix + formatUnderscoreFolderName_(delivName);
-    });
-
+  const svcPad = order.length >= 100 ? 3 : 2;
+  return order.map((svc, sIdx) => {
+    const delivs = map[svc].deliverables;
+    const delivPad = delivs.length >= 100 ? 3 : 2;
     return {
-      folderName: svcFolderName,
-      deliverables: delivFolderNames
+      folderName: String(sIdx + 1).padStart(svcPad, '0') + '_' + formatUnderscoreFolderName_(svc),
+      deliverables: delivs.map((d, dIdx) =>
+        String(dIdx + 1).padStart(delivPad, '0') + '_' + formatUnderscoreFolderName_(d)
+      )
     };
   });
 }
@@ -180,38 +338,10 @@ function formatUnderscoreFolderName_(label) {
     .replace(/^_+|_+$/g, '');
 }
 
-function syncDynamicSubfolders_(clientFolder, folderTree) {
-  const existingSvcFolders = {};
-  const svcIter = clientFolder.getFolders();
-  while (svcIter.hasNext()) {
-    const f = svcIter.next();
-    existingSvcFolders[f.getName()] = f;
-  }
-
-  for (let j = 0; j < folderTree.length; j++) {
-    const svcItem = folderTree[j];
-    let serviceFolder = existingSvcFolders[svcItem.folderName];
-    if (!serviceFolder) {
-      serviceFolder = clientFolder.createFolder(svcItem.folderName);
-      existingSvcFolders[svcItem.folderName] = serviceFolder;
-    }
-
-    const existingDelivFolders = new Set();
-    const delivIter = serviceFolder.getFolders();
-    while (delivIter.hasNext()) {
-      existingDelivFolders.add(delivIter.next().getName());
-    }
-
-    for (let k = 0; k < svcItem.deliverables.length; k++) {
-      const delivName = svcItem.deliverables[k];
-      if (!existingDelivFolders.has(delivName)) {
-        serviceFolder.createFolder(delivName);
-        existingDelivFolders.add(delivName);
-      }
-    }
-  }
+function extractDriveId_(url) {
+  const m = String(url || '').match(/[-\w]{25,}/);
+  return m ? m[0] : '';
 }
-
 
 // ============================================================================
 // 2. TAMPER-PROOF AUTOMATED TIME TRACKING (Excl. Under Review & Waiting on Client)
