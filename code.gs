@@ -13,16 +13,6 @@ const FOLDER_GEN_CONFIG = Object.freeze({
   DRIVE_API_BASE: 'https://www.googleapis.com/drive/v3/files'
 });
 
-function onOpen() {
-  SpreadsheetApp.getUi()
-    .createMenu('⚡ Automation⚡')
-    .addItem('1. Generate Client Folders (Next Batch)', 'createClientFolderStructure')
-    .addItem('1b. Reset Folder Batch Checkpoint', 'resetFolderGenCheckpoint')
-    .addSeparator()
-    .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
-    .addToUi();
-}
-
 function resetFolderGenCheckpoint() {
   PropertiesService.getDocumentProperties().deleteProperty(FOLDER_GEN_CONFIG.PROP_NEXT_ROW);
   SpreadsheetApp.getUi().alert('Checkpoint reset. Next run will start from row 2.');
@@ -881,7 +871,7 @@ function sortActiveTasksToTop() {
 
 
 // ============================================================================
-// DAILY DASHBOARD A4 PDF SNAPSHOT & EMAIL AUTOMATION (8:00 PM IST)
+// WEEKLY DASHBOARD A4 PDF SNAPSHOT & EMAIL AUTOMATION (SATURDAYS, 8:00 PM IST)
 // ============================================================================
 const SNAPSHOT_CONFIG = {
   SHEET_NAME: 'Dashboard & Analytics',
@@ -913,36 +903,34 @@ const SNAPSHOT_CONFIG = {
 };
 
 /**
- * Adds a manual "Send Daily Dashboard PDF Now" button to your Automation menu
+ * Trigger entry point (keeps existing function name so your Saturday trigger works).
+ * Runs ONLY on Saturdays in IST for that week (Monday–Saturday).
  */
-function onOpen() {
-  const ui = SpreadsheetApp.getUi();
-  ui.createMenu('⚡ Automation⚡')
-    .addItem('1. Generate Client Folders', 'createClientFolderStructure')
-    .addSeparator()
-    .addItem('2. Send Daily Dashboard PDF Now', 'sendDailyDashboardSnapshot')
-    // .addSeparator()
-    // .addItem('3. Sort Active Tasks to Top', 'sortActiveTasksToTop')
-    // .addSeparator()
-    // .addItem('4. Setup 8:00 PM IST Daily PDF Trigger', 'createDaily8PMTrigger')
-    .addToUi();
+function sendDailyDashboardSnapshot() {
+  runWeeklyDashboardSnapshot_(false);
 }
 
 /**
- * Main function:
- * 1. Sets Comparison = Custom, Custom Start = Today, Custom End = Today
+ * Manual test entry point (generates weekly PDF on any day from the menu/editor).
+ */
+function sendWeeklyDashboardSnapshotManual() {
+  runWeeklyDashboardSnapshot_(true);
+}
+
+/**
+ * Core weekly snapshot runner:
+ * 1. Sets Comparison = Custom, Custom Start = Monday, Custom End = Saturday (of current week)
  * 2. Exports "Dashboard & Analytics" as an A4 PDF and saves to Drive
  * 3. Emails PDF as a physical attachment to pcskundan@cskundan.com
- * 4. Restores dashboard filters back to default (Screenshot 3)
+ * 4. Restores dashboard filters (including clearing H6 & L6) in `finally`
  */
-function sendDailyDashboardSnapshot() {
+function runWeeklyDashboardSnapshot_(ignoreDayCheck) {
   const tz = SNAPSHOT_CONFIG.TIMEZONE;
   const now = new Date();
 
-  // Skip PDF export and email on Sundays (0 = Sunday in 'u' or parse day name in IST)
-  const dayName = Utilities.formatDate(now, tz, 'EEE'); // 'Sun' on Sundays
-  if (dayName === 'Sun') {
-    Logger.log('Skipping daily dashboard PDF snapshot on Sunday.');
+  const dayName = Utilities.formatDate(now, tz, 'EEE'); // 'Sat' on Saturdays
+  if (!ignoreDayCheck && dayName !== 'Sat') {
+    Logger.log('Skipping weekly dashboard PDF snapshot on ' + dayName + ' (runs Saturdays only).');
     return;
   }
 
@@ -952,13 +940,22 @@ function sendDailyDashboardSnapshot() {
     throw new Error('Sheet "' + SNAPSHOT_CONFIG.SHEET_NAME + '" not found.');
   }
 
-  const todayStr = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
-  const displayDate = Utilities.formatDate(now, tz, 'dd MMM yyyy');
+  // Compute Monday (start) -> Saturday (end) of the current week in IST
+  const isoDayNum = Number(Utilities.formatDate(now, tz, 'u')); // Mon=1 ... Sat=6, Sun=7
+  const daysSinceMonday = isoDayNum === 7 ? 6 : isoDayNum - 1;
+  const weekStartDate = new Date(now.getTime() - daysSinceMonday * 86400000);
+  const weekEndDate = now;
+
+  const weekStartStr = Utilities.formatDate(weekStartDate, tz, 'yyyy-MM-dd');
+  const weekEndStr = Utilities.formatDate(weekEndDate, tz, 'yyyy-MM-dd');
+  const displayStart = Utilities.formatDate(weekStartDate, tz, 'dd MMM yyyy');
+  const displayEnd = Utilities.formatDate(weekEndDate, tz, 'dd MMM yyyy');
+
   const c = SNAPSHOT_CONFIG.CELLS;
   const d = SNAPSHOT_CONFIG.DEFAULTS;
 
   try {
-    // 1. Apply clean Custom Today filter state for the daily snapshot
+    // 1. Apply clean Custom Week filter state (Monday to Saturday)
     dashSheet.getRange(c.MONTH).setValue('All Months');
     dashSheet.getRange(c.WEEK).setValue(d.WEEK);
     dashSheet.getRange(c.CLIENT).setValue(d.CLIENT);
@@ -968,25 +965,26 @@ function sendDailyDashboardSnapshot() {
     dashSheet.getRange(c.ASSIST).setValue(d.ASSIST);
 
     dashSheet.getRange(c.COMPARISON).setValue('Custom');
-    dashSheet.getRange(c.CUSTOM_START).setNumberFormat('@').setValue(todayStr);
-    dashSheet.getRange(c.CUSTOM_END).setNumberFormat('@').setValue(todayStr);
+    dashSheet.getRange(c.CUSTOM_START).setNumberFormat('@').setValue(weekStartStr);
+    dashSheet.getRange(c.CUSTOM_END).setNumberFormat('@').setValue(weekEndStr);
 
     // Flush & wait so formulas and charts finish recalculating before export
     SpreadsheetApp.flush();
     Utilities.sleep(6000);
 
     // 2. Export "Dashboard & Analytics" tab as A4 Landscape PDF
-    const pdfBlob = exportSheetAsA4Pdf_(ss, dashSheet, `Kundan_Associates_Dashboard_${todayStr}.pdf`);
+    const pdfName = `Kundan_Associates_Weekly_Dashboard_${weekStartStr}_to_${weekEndStr}.pdf`;
+    const pdfBlob = exportSheetAsA4Pdf_(ss, dashSheet, pdfName);
 
     // 3. Save physical PDF copy to target Google Drive folder
     const folder = DriveApp.getFolderById(SNAPSHOT_CONFIG.DRIVE_FOLDER_ID);
     const savedFile = folder.createFile(pdfBlob);
 
     // 4. Send email with physical PDF attachment
-    const subject = `Kundan & Associates • Daily Delivery & Analytics Snapshot (${displayDate})`;
+    const subject = `Kundan & Associates • Weekly Delivery & Analytics Snapshot (${displayStart} – ${displayEnd})`;
     const body =
       `Hi Team,\n\n` +
-      `Please find attached the daily A4 PDF snapshot of the Executive Delivery & Analytics Dashboard for ${displayDate} (Comparison: Custom | ${todayStr} to ${todayStr}).\n\n` +
+      `Please find attached the weekly A4 PDF snapshot of the Executive Delivery & Analytics Dashboard for the week of ${displayStart} to ${displayEnd} (Comparison: Custom | ${weekStartStr} to ${weekEndStr}).\n\n` +
       `• Drive Archive Copy: ${savedFile.getUrl()}\n\n` +
       `Regards,\nKundan & Associates Automation`;
 
@@ -997,7 +995,7 @@ function sendDailyDashboardSnapshot() {
       attachments: [savedFile.getAs(MimeType.PDF)]
     });
   } finally {
-    // 5. Restore dashboard filters back to Current Month & MoM
+    // 5. Restore dashboard filters back to defaults (and clear Custom Start/End)
     resetDashboardFiltersToDefault_(dashSheet);
   }
 }
@@ -1012,6 +1010,8 @@ function resetDashboardFiltersToDefault_(dashSheet) {
   dashSheet.getRange(c.MONTH).setValue(d.MONTH);
   dashSheet.getRange(c.WEEK).setValue(d.WEEK);
   dashSheet.getRange(c.COMPARISON).setValue(d.COMPARISON);
+  dashSheet.getRange(c.CUSTOM_START).clearContent();
+  dashSheet.getRange(c.CUSTOM_END).clearContent();
   dashSheet.getRange(c.CLIENT).setValue(d.CLIENT);
   dashSheet.getRange(c.SERVICE).setValue(d.SERVICE);
   dashSheet.getRange(c.DELIVERABLE).setValue(d.DELIVERABLE);
@@ -1060,7 +1060,7 @@ function exportSheetAsA4Pdf_(ss, sheet, fileName) {
 }
 
 /**
- * Run once (from menu or Apps Script editor) to schedule daily execution at 8:00 PM IST
+ * Run once (from menu or Apps Script editor) to schedule weekly execution every Saturday at 8:00 PM IST
  */
 function createDaily8PMTrigger() {
   // Remove any existing snapshot triggers to prevent duplicates
@@ -1071,15 +1071,15 @@ function createDaily8PMTrigger() {
     }
   }
 
-  // Schedule daily run between 8:00 PM and 9:00 PM IST
+  // Schedule weekly run every Saturday between 8:00 PM and 9:00 PM IST
   ScriptApp.newTrigger('sendDailyDashboardSnapshot')
     .timeBased()
+    .onWeekDay(ScriptApp.WeekDay.SATURDAY)
     .atHour(20)
-    .everyDays(1)
     .inTimezone(SNAPSHOT_CONFIG.TIMEZONE)
     .create();
 
-  SpreadsheetApp.getUi().alert('Scheduled! Daily dashboard PDF snapshot will run every day at 8:00 PM IST.');
+  SpreadsheetApp.getUi().alert('Scheduled! Weekly dashboard PDF snapshot will run every Saturday at 8:00 PM IST.');
 }
 
 
@@ -1128,22 +1128,24 @@ const KUNDAN_OPS_CONFIG = {
 };
 
 /**
- * Updated Menu (merges your existing actions + Points 1, 4, and 5)
+ * Single merged Automation menu
  */
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
   ui.createMenu('⚡ Automation⚡')
-    .addItem('1. Generate Client Folders', 'createClientFolderStructure')
-    // .addItem('2. Sort Active Tasks to Top', 'sortActiveTasksToTop')
-    // .addSeparator()
-    .addItem('2. Send Daily Dashboard PDF Now', 'sendDailyDashboardSnapshot')
-    // .addItem('4. Setup 8:00 PM IST Daily PDF Trigger', 'createDaily8PMTrigger')
-    // .addSeparator()
+    .addItem('1. Generate Client Folders (Next Batch)', 'createClientFolderStructure')
+    .addItem('1b. Reset Folder Batch Checkpoint', 'resetFolderGenCheckpoint')
+    .addSeparator()
+    .addItem('2. Send Weekly Dashboard PDF Now (Sat Guard)', 'sendDailyDashboardSnapshot')
+    .addItem('2b. Test Weekly Dashboard PDF Now (Any Day)', 'sendWeeklyDashboardSnapshotManual')
+    .addItem('2c. Setup Saturday 8:00 PM IST PDF Trigger', 'createDaily8PMTrigger')
+    .addSeparator()
     .addItem('3. Send Due-Date & Missing-Deadline Alerts Now', 'sendDueDateEscalationDigest')
-    // .addItem('6. Setup 9:00 AM IST Due-Date Alert Trigger', 'createDaily9AMDueDateTrigger')
-    // .addSeparator()
+    .addItem('3b. Setup 9:00 AM IST Due-Date Alert Trigger', 'createDaily9AMDueDateTrigger')
+    .addSeparator()
     .addItem('4. Generate Client Delivery Summary Drafts (Gmail)', 'createClientDeliverySummaryDrafts')
     .addItem('5. Run Data Hygiene & Guardrail Audit', 'runDataHygieneAudit')
+    .addItem('6. Sort Active Tasks to Top', 'sortActiveTasksToTop')
     .addToUi();
 }
 
@@ -1400,7 +1402,6 @@ function runDataHygieneAudit() {
     const dueDate = row[C.DUE_DATE - 1];
     const status = String(row[C.TASK_STATUS - 1] || '').trim();
     const hours = Number(row[C.HOURS_SPENT - 1] || 0);
-    const achievement = String(row[C.KEY_ACHIEVE - 1] || '').trim();
     const startTs = row[C.START_TS - 1];
 
     // Skip completely empty template rows
@@ -1418,9 +1419,8 @@ function runDataHygieneAudit() {
     if (status && status !== 'Completed' && (!dueDate || String(dueDate).trim() === '')) {
       issues.push('Open Task Missing Due Date');
     }
-    if (status === 'Completed') {
-      if (!endDate) issues.push('Completed Task Missing End Date');
-      // if (!achievement) issues.push('Completed Task Missing Key Achievement');
+    if (status === 'Completed' && !endDate) {
+      issues.push('Completed Task Missing End Date');
     }
     if (hours > 0 && !startDate && !startTs) {
       issues.push('Hours Logged Without Start Date/Timestamp');
